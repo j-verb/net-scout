@@ -32,7 +32,7 @@ install -m 755 netscout ~/.local/bin/netscout
 
 Make sure ~/.local/bin is on your PATH before using the command without ./.
 
-## v0.5.0-dev (preview)
+## What's new in v0.5.0
 
 - Clean-clone builds include the generated Go module checksums. No new direct dependencies.
 - Live host and port counts update every dashboard tick during TCP scanning. Each scan begins with a fresh live view; the previous completed result remains available for exports. Newly discovered devices can be edited once the scan completes.

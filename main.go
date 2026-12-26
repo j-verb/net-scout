@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const version = "0.5.0-dev"
+const version = "0.5.0"
 const defaultPorts = "21,22,23,25,53,80,110,139,143,443,445,631,3306,3389,5432,6379,8000,8080,8443"
 
 type probe struct {
