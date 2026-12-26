@@ -204,7 +204,7 @@ type deviceEdit struct{
 func (m *dashboard) startDeviceEdit(key string) {
 	d,ok:=m.inventory[key]
 	if !ok {
-		m.notice="A device must respond before it can be added to inventory"
+		m.notice="Device not yet inventoried; wait for a completed responding scan"
 		return
 	}
 	expected:=""

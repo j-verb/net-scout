@@ -19,7 +19,6 @@ Use Go 1.23 or later. Extract the project ZIP, open a terminal in the
 project directory (net-scout if cloned), and run:
 
 ```bash
-go mod tidy
 go build -o netscout .
 ./netscout -help
 ```
@@ -33,7 +32,14 @@ install -m 755 netscout ~/.local/bin/netscout
 
 Make sure ~/.local/bin is on your PATH before using the command without ./.
 
-## Launch NetScout v0.4
+## v0.5.0-dev (preview)
+
+- Clean-clone builds include the generated Go module checksums. No new direct dependencies.
+- Live host and port counts update every dashboard tick during TCP scanning. Each scan begins with a fresh live view; the previous completed result remains available for exports. Newly discovered devices can be edited once the scan completes.
+- Scan progress distinguishes TCP checks, optional service identification, DNS and MAC/vendor lookup. JSON reports record both `tcp_scan_ms` and total `elapsed_ms`.
+- Monitoring still compares only completed scans, and the existing key bindings and scan defaults are unchanged.
+
+## Launch NetScout
 
 Run the executable with no arguments to open the new interactive setup:
 
@@ -197,7 +203,10 @@ a 10-second scan followed by a 15-second delay starts the next round about
 ```
 
 The upper panel shows live probe progress, responsive targets, open ports,
-and completed scans. The host table is refreshed at the end of each scan.
+and completed scans. The host table and open-port counts update in batches during the scan.
+Activity history, inventory alerts and exports still use completed scans only.
+During enrichment, the progress bar shows the current phase (protocol checks,
+DNS or MAC/vendor lookup).
 A responsive target is one where at least one tested TCP connection was open
 or explicitly refused; this is not proof of device identity or uptime.
 By default, unconfirmed hosts are hidden. Press A to show them.
