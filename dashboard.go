@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/netip"
@@ -25,6 +24,8 @@ type dashboardConfig struct {
 	showAll bool
 	historyPath string
 	lookupNames bool
+	identify bool
+	profile, inventoryPath string
 }
 
 type hostView struct {
@@ -37,6 +38,7 @@ type hostView struct {
 type scanFinished struct {
 	report report
 	names map[string]string
+	links map[string]neighborInfo
 }
 type clockTick time.Time
 type saveFinished struct {
@@ -62,6 +64,13 @@ type dashboard struct {
 	historyView bool
 	historyOffset int
 	form *settingsForm
+	inventory deviceStore
+	inventoryView bool
+	invCursor int
+	invEdit *deviceEdit
+	links map[string]neighborInfo
+	flagged map[string]bool
+	alertCount int
 }
 
 var (
@@ -83,7 +92,14 @@ func runDashboard(parent context.Context, stdout, stderr io.Writer, cfg dashboar
 	}
 	var historyErr error
 	m.history,historyErr=loadHistory(cfg.historyPath)
+	var invErr error
+	m.inventory,invErr=loadInventory(cfg.inventoryPath)
+	if invErr!=nil {
+		m.notice="Inventory unavailable; disk writes disabled: "+invErr.Error()
+		m.cfg.inventoryPath=""
+	}
 	if historyErr!=nil {m.notice="History unavailable: "+historyErr.Error()}
+	if m.inventory==nil {m.inventory=deviceStore{}}
 	if !m.active {
 		f:=newForm(cfg,true)
 		m.form=&f
@@ -109,13 +125,14 @@ func (m dashboard) scanCmd() tea.Cmd {
 		})
 		r.ElapsedMS = time.Since(start).Milliseconds()
 		r.Cancelled = ctx.Err() != nil
+		if cfg.identify && !r.Cancelled {r.ServiceChecks=identifyOpenServices(ctx,results)}
 		summarize(&r, results, true)
 		if cfg.lookupNames && !r.Cancelled {
 			names = resolveNames(ctx,makeHosts(cfg.ips,results),names)
 		}
 		r.Cancelled=ctx.Err()!=nil
 		r.Hostnames=names
-		return scanFinished{report:r,names:names}
+		return scanFinished{report:r,names:names,links:neighbors()}
 	}
 }
 
@@ -221,24 +238,6 @@ func (m *dashboard) restoreSelection(ip string) {
 	m.detailOffset = 0
 }
 
-func saveReport(r report) tea.Cmd {
-	return func() tea.Msg {
-		f, err := os.CreateTemp(".", "netscout-"+time.Now().Format("20060102-150405")+"-*.json")
-		if err != nil { return saveFinished{err:err} }
-		name := f.Name()
-		enc := json.NewEncoder(f)
-		enc.SetIndent("", "  ")
-		err = enc.Encode(r)
-		closeErr := f.Close()
-		if err == nil { err = closeErr }
-		if err != nil {
-			os.Remove(name)
-			return saveFinished{err:err}
-		}
-		return saveFinished{path:name}
-	}
-}
-
 func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -257,6 +256,13 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		newHosts := makeHosts(m.cfg.ips, v.report.Results)
 		events:=changes(m.hosts,newHosts)
 		m.names=v.names
+		m.links=v.links
+		if m.inventory==nil {m.inventory=deviceStore{}}
+		alerts,flagged:=inventoryUpdate(m.inventory,m.cfg.target,newHosts,v.names,v.links,time.Now())
+		m.flagged,m.alertCount=flagged,len(alerts)
+		events=append(events,alerts...)
+		if err:=saveInventory(m.cfg.inventoryPath,m.inventory);err!=nil {m.notice="Inventory save failed: "+err.Error()}
+		v.report.Devices=inventorySnapshot(m.inventory,m.cfg.target,newHosts)
 		for _, e := range events[maxInt(0,len(events)-99):] { m.log(e) }
 		m.hosts = newHosts
 		m.restoreSelection(ip)
@@ -283,6 +289,9 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cursor,m.detailOffset,m.completed=0,0,0
 		m.detail,m.paused,m.historyView=false,false,false
 		m.last=report{}
+		m.flagged=nil
+		m.alertCount=0
+		m.links=nil
 		m.logs=nil
 		m.log("Settings applied; starting new scan")
 		cmd:=m.begin()
@@ -306,19 +315,50 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.form=nil
 			case "tab","down": f.field=(f.field+1)%len(f.values)
 			case "shift+tab","up": f.field=(f.field+len(f.values)-1)%len(f.values)
+			case "f3": f.cycleProfile()
+			case "f4": f.identify=!f.identify; f.profile="custom"
 			case "f2":
 				f.choice=(f.choice+1)%len(f.choices)
 				f.values[0]=f.choices[f.choice].target
-			case "ctrl+u": f.values[f.field]=""
+			case "ctrl+u": f.values[f.field]="";if f.field>0 {f.profile="custom"}
 			case "backspace","delete":
-				r:=[]rune(f.values[f.field]);if len(r)>0 {f.values[f.field]=string(r[:len(r)-1])}
+				r:=[]rune(f.values[f.field]);if len(r)>0 {f.values[f.field]=string(r[:len(r)-1]);if f.field>0 {f.profile="custom"}}
 			case "enter":
 				if m.active {f.err="Wait for the current scan to finish, then Enter again";return m,nil}
 				f.err="";f.validating=true
 				return m,f.validate(m.ctx,m.cfg)
 			default:
-				if v.Type==tea.KeyRunes && len([]rune(f.values[f.field]))+len(v.Runes)<=8192 {f.values[f.field]+=string(v.Runes)}
+				if v.Type==tea.KeyRunes && len([]rune(f.values[f.field]))+len(v.Runes)<=8192 {f.values[f.field]+=string(v.Runes);if f.field>0 {f.profile="custom"}}
 				if v.String()==" " && v.Type!=tea.KeyRunes && len(f.values[f.field])<8192 {f.values[f.field]+=" "}
+			}
+			return m,nil
+		}
+		if m.invEdit!=nil {
+			e:=m.invEdit
+			switch v.String() {
+			case "esc": m.invEdit=nil
+			case "tab","down":e.field=(e.field+1)%3
+			case "shift+tab","up":e.field=(e.field+2)%3
+			case "ctrl+u":e.values[e.field]=""
+			case "backspace","delete":
+				r:=[]rune(e.values[e.field]);if len(r)>0 {e.values[e.field]=string(r[:len(r)-1])}
+			case "enter":
+				if err:=m.applyDeviceEdit();err!=nil {e.err=err.Error()} else {m.invEdit=nil}
+			default:
+				if v.Type==tea.KeyRunes && len([]rune(e.values[e.field]))+len(v.Runes)<=1024 {e.values[e.field]+=string(v.Runes)}
+				if v.String()==" " && v.Type!=tea.KeyRunes {e.values[e.field]+=" "}
+			}
+			return m,nil
+		}
+		if m.inventoryView {
+			keys:=inventoryKeys(m.inventory)
+			switch v.String(){
+			case "q":return m,tea.Quit
+			case "esc","i":m.inventoryView=false
+			case "up","k":if m.invCursor>0 {m.invCursor--}
+			case "down","j":if m.invCursor+1<len(keys) {m.invCursor++}
+			case "enter":
+				if m.invCursor<len(keys) {m.startDeviceEdit(keys[m.invCursor])}
 			}
 			return m,nil
 		}
@@ -332,6 +372,12 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m,nil
 		}
 		switch v.String() {
+		case "i":
+			m.inventoryView=true;m.invCursor=0
+		case "n":
+			if ip:=m.picked();ip!="" {
+				m.startDeviceEdit(deviceKey(m.cfg.target,ip))
+			}
 		case "e":
 			f:=newForm(m.cfg,false);m.form=&f
 		case "h":
@@ -355,13 +401,18 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ip := m.picked()
 			m.all = !m.all
 			m.restoreSelection(ip)
-		case "s":
+		case "s","c","b":
 			if m.completed == 0 {
 				m.notice = "Wait for the first scan to finish"
 			} else if !m.saving {
 				m.saving = true
 				m.notice = "Saving last completed scan..."
-				return m, saveReport(m.last)
+				format:="json"
+				if v.String()=="c" {format="csv"}
+				if v.String()=="b" {format="html"}
+				r:=m.last
+				r.Devices=inventorySnapshot(m.inventory,m.cfg.target,m.hosts)
+				return m,saveFormat(r,format)
 			}
 		case "enter":
 			if len(m.visible()) > 0 {

@@ -3,3 +3,5 @@
 /dist/
 /scan.json
 /netscout-*.json
+/netscout-*.csv
+/netscout-*.html

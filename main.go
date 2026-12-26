@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,7 +20,7 @@ import (
 	"time"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 const defaultPorts = "21,22,23,25,53,80,110,139,143,443,445,631,3306,3389,5432,6379,8000,8080,8443"
 
 type probe struct {
@@ -32,6 +33,7 @@ type result struct {
 	Port int `json:"port"`
 	Status string `json:"status"`
 	ServiceHint string `json:"service_hint,omitempty"`
+	ObservedService string `json:"observed_service,omitempty"`
 	DurationMS int64 `json:"duration_ms"`
 }
 
@@ -50,6 +52,8 @@ type report struct {
 	Cancelled bool `json:"cancelled"`
 	Results []result `json:"results"`
 	Hostnames map[string]string `json:"hostnames,omitempty"`
+	Devices map[string]deviceRecord `json:"devices,omitempty"`
+	ServiceChecks int `json:"service_checks,omitempty"`
 }
 
 var services = map[int]string{
@@ -230,10 +234,11 @@ func summarize(r *report, results []result, all bool) {
 }
 
 func printReport(w io.Writer, r report) {
-	fmt.Fprintf(w, "\n%-40s %6s  %-13s %-12s %s\n", "HOST", "PORT", "STATUS", "SERVICE*", "TIME")
+	fmt.Fprintf(w, "\n%-40s %6s  %-13s %-12s %s\n", "HOST", "PORT", "STATUS", "SERVICE* / OBSERVED", "TIME")
 	fmt.Fprintln(w, strings.Repeat("-", 87))
 	for _, v := range r.Results {
 		hint := v.ServiceHint
+		if v.ObservedService!="" {hint=v.ObservedService}
 		if hint == "" {
 			hint = "-"
 		}
@@ -249,7 +254,7 @@ func printReport(w io.Writer, r report) {
 	if r.Cancelled {
 		fmt.Fprintln(w, "Interrupted: partial results.")
 	}
-	fmt.Fprintln(w, "* Service names are port-based hints, not verified protocols.")
+	fmt.Fprintln(w, "* Port names are hints; optional observed responses are protocol indications, not version verification.")
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -269,6 +274,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	history := fs.String("history", defaultHistoryPath(), "persistent dashboard history file")
 	noHistory := fs.Bool("no-history", false, "disable persistent activity history")
 	noDNS := fs.Bool("no-dns", false, "skip reverse-DNS hostnames in dashboard")
+	profile := fs.String("profile","standard","quick, standard, detailed or custom scan profile")
+	identify := fs.Bool("identify",false,"optional bounded protocol checks on open TCP ports")
+	inventory := fs.String("inventory",defaultInventoryPath(),"persistent device inventory JSON file")
+	noInventory := fs.Bool("no-inventory",false,"keep device inventory in memory only")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "NetScout — TCP network scanner for authorized networks")
 		fmt.Fprintln(stderr, "Usage: netscout [options]")
@@ -285,6 +294,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *showVersion {
 		fmt.Fprintln(stdout, "NetScout "+version)
 		return 0
+	}
+	explicit:=map[string]bool{}
+	fs.Visit(func(f *flag.Flag){explicit[f.Name]=true})
+	if p,ok:=findProfile(*profile);ok {
+		if !explicit["ports"] {*portSpec=p.ports}
+		if !explicit["interval"] {*interval,_=time.ParseDuration(p.interval)}
+		if !explicit["workers"] {*workers,_=strconv.Atoi(p.workers)}
+		if !explicit["timeout"] {*timeout,_=time.ParseDuration(p.timeout)}
+		if !explicit["identify"] {*identify=p.identify}
+		if explicit["ports"] || explicit["interval"] || explicit["workers"] || explicit["timeout"] || explicit["identify"] {*profile="custom"}
+	} else if *profile!="custom" {
+		fmt.Fprintln(stderr,"Unknown profile; use quick, standard, detailed or custom.")
+		return 2
 	}
 	if fs.NArg() != 0 || *workers < 1 || *workers > 64 || *timeout < 50*time.Millisecond || *timeout > 30*time.Second {
 		fmt.Fprintln(stderr, "Invalid options: use 1–64 workers and a timeout of 50ms–30s.")
@@ -312,8 +334,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	cfg := dashboardConfig{target:strings.TrimSpace(*target), ports:ports, workers:*workers,
-		timeout:*timeout, interval:*interval, showAll:*all, historyPath:*history, lookupNames:!*noDNS}
+		timeout:*timeout, interval:*interval, showAll:*all, historyPath:*history, lookupNames:!*noDNS, identify:*identify, profile:*profile, inventoryPath:*inventory}
 	if *noHistory { cfg.historyPath = "" }
+	if *noInventory { cfg.inventoryPath = "" }
+	if dashboardMode && cfg.inventoryPath!="" && cfg.historyPath!="" {
+		a,_:=filepath.Abs(cfg.inventoryPath)
+		b,_:=filepath.Abs(cfg.historyPath)
+		if a==b {fmt.Fprintln(stderr,"History and inventory must use different files.");return 2}
+	}
 	if dashboardMode && cfg.target == "" {
 		return runDashboard(ctx, stdout, stderr, cfg)
 	}
@@ -339,6 +367,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "Scanning %d host(s), %d port(s) each, %d workers. Ctrl+C to stop.\n", len(ips), len(ports), *workers)
 	start := time.Now()
 	results := scan(ctx, ips, ports, *workers, *timeout)
+	if *identify && ctx.Err()==nil {r.ServiceChecks=identifyOpenServices(ctx,results)}
 	r.ElapsedMS = time.Since(start).Milliseconds()
 	r.Cancelled = ctx.Err() != nil
 	summarize(&r, results, *all)

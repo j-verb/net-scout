@@ -33,7 +33,7 @@ install -m 755 netscout ~/.local/bin/netscout
 
 Make sure ~/.local/bin is on your PATH before using the command without ./.
 
-## Launch NetScout v0.3
+## Launch NetScout v0.4
 
 Run the executable with no arguments to open the new interactive setup:
 
@@ -88,6 +88,90 @@ disk persistence with -no-history. Live in-memory activity still works.
 Existing -target commands without -tui remain one-time scans; explicit
 dashboard launches still work as before.
 
+## What's new in v0.4
+
+### Scan profiles and service checks
+
+Press **F3** on the setup/settings screen to switch Quick, Standard,
+Detailed and Custom. F4 toggles optional service checking. Edit any
+scan parameter to customize the selected profile.
+
+| Profile | Scope | Refresh delay | Service checks |
+| --- | --- | --- | --- |
+| Quick | 7 common TCP ports | 15s | Off |
+| Standard | Original 19 common TCP ports | 15s | Off |
+| Detailed | Expanded curated TCP list | 45s | On |
+| Custom | Your own requested ports/settings | Your choice | Your choice |
+
+Profiles can also be selected at launch:
+
+```bash
+./netscout -profile quick
+./netscout -target 192.168.1.0/24 -tui -profile detailed
+./netscout -target 127.0.0.1 -ports 22,80,443 -identify
+```
+
+Explicit flags override preset settings. Service checks make extra TCP
+connections to up to 128 open ports per scan, with at most eight concurrent
+checks and a 1.2-second connection/read deadline. They look for bounded
+server-first greetings (including SSH, FTP/SMTP, POP3, and IMAP) or make an
+HTTP HEAD request on conventional web ports. HTTPS checks negotiate TLS but
+do not validate certificate trust, send credentials, or follow redirects.
+Some servers do not return a recognizable greeting; blank means unverified.
+These checks identify observed protocol responses, not software versions,
+vulnerabilities or authenticated identities. Leave checks off for quiet
+monitoring; use them only against systems you are permitted to assess.
+
+### Inventory and alerts
+
+Press I to open the saved device inventory. Select a device and press Enter
+to edit its name, notes, and optional expected TCP ports. You can also press
+N on the dashboard to name the highlighted responding device.
+
+Inventory records are keyed by the target string and IP, not a guaranteed
+stable device identity. A different target expression creates a separate
+scope. The record includes first/last seen time, custom labels and notes,
+last observed TCP statuses, and available PTR and MAC information.
+MAC changes generate alerts; a reused DHCP address may represent a different
+device, so review the assigned name if its MAC changes.
+
+An expected port list (e.g. 22,443) is optional. Blank uses the last observed
+status as a baseline. New responding IPs, a changed MAC, and newly observed
+open ports from prior tested non-open statuses are highlighted. An open port
+outside an explicit expected list is flagged while observed. Alerts are
+recorded in the activity history. Alerts are observations, not proof of
+intrusion; a previous timeout or firewall change may account for them.
+
+On Linux, NetScout reads the local ARP cache and interface addresses. Remote
+routed targets and uncached or IPv6 neighbors may not have an available MAC.
+Manufacturer lookup uses an existing local IEEE OUI or Nmap prefix file,
+never a cloud lookup. On Ubuntu you can optionally install an OUI database
+with:
+
+```bash
+sudo apt install ieee-data
+```
+
+A MAC with the locally administered bit set is labeled as such (often a
+randomized address or VM). Manufacturer matches are best-effort assignments,
+not verified hardware brands. No root privileges are required for NetScout.
+
+Inventory defaults to ~/.local/state/netscout/inventory.json (or XDG_STATE_HOME
+if set). Files are local and new files are private to your account. Use
+-inventory PATH for another location, or -no-inventory for session-only
+records. Use one NetScout process per inventory file to avoid conflicting
+writes. Keep backups if you rely on the device notes.
+
+### Export reports
+
+After a completed dashboard scan, press S for JSON, C for CSV, or B for a
+self-contained HTML report. The unique report file is saved in your current
+working directory, never overwriting an earlier report. Reports include
+the latest scan results and available device metadata. Open HTML in your
+browser or import CSV into a spreadsheet. CSV protects formula-like text
+fields and HTML escapes display data. Files can contain private IPs, names,
+notes and MAC addresses; share only if appropriate.
+
 ## Live dashboard
 
 Start NetScout in continuous monitoring mode:
@@ -128,7 +212,11 @@ By default, unconfirmed hosts are hidden. Press A to show them.
 | A | Toggle all targets / responsive hosts |
 | E | Edit scan settings |
 | H | Show saved activity history |
-| S | Save latest complete scan as a unique JSON file in current directory |
+| I | Open persistent device inventory |
+| N | Edit selected responding device |
+| S | Save latest scan as JSON |
+| C | Save as CSV |
+| B | Save as HTML |
 | Q or Ctrl+C | Quit and stop active scanning |
 
 The activity log records transitions in observed TCP responses and open ports.
@@ -191,6 +279,10 @@ to localhost, rather than accessible across your LAN.
 | -history | Path to persistent dashboard JSONL history | local state dir |
 | -no-history | Do not write persistent history | false |
 | -no-dns | Skip reverse-DNS lookups | false |
+| -profile | quick, standard, detailed, custom | standard |
+| -identify | Enable optional protocol checks | profile dependent |
+| -inventory | Persistent device inventory path | local state dir |
+| -no-inventory | Keep device inventory in memory only | false |
 | -interval | Delay after completed scan (5s–24h, dashboard only) | 15s |
 | -json | Emit machine-readable JSON to stdout | false |
 | -version | Print version | |
@@ -262,13 +354,13 @@ go vet ./...
 
 The included tests cover port parsing, CIDR expansion, a local TCP listener,
 JSON output, and cancellation. Additional dashboard tests cover host aggregation,
-change detection, pause/resume transitions, and small-window rendering. They do not require scanning another computer.
+change detection, pause/resume transitions, small-window rendering, inventory persistence, alerts, profiles, and export escaping. They do not require scanning another computer.
 
 ## Scope
 
 Use only on systems you own or have explicit permission to assess. Even a
 basic TCP connect scan can be logged by the destination or network.
 
-Version 0.3.0 adds local-network detection and confirmation, default dashboard
-startup without arguments, reverse DNS, persistent history, a split-pane UI,
-and editable scan settings. One-time CLI scans remain available with -target.
+Version 0.4.0 adds persistent device inventory, local MAC and vendor hints,
+optional protocol checks, profiles, alerts and CSV/HTML reports. The original
+one-time CLI and continuous dashboard workflows remain available.
