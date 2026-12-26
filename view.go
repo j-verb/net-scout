@@ -36,8 +36,7 @@ func (m dashboard) View() string {
 	if m.inventoryView {return m.inventoryScreen(w,h)}
 	if m.historyView {return m.historyScreen(w,h)}
 	if m.detail && (w<90 || h<23) {
-		return panel("HOST DETAILS",m.detailRows(m.visible(),w-2,h-5),w,h-2,true)+"
-"+subtle.Render(clipLine("↑↓ Ports  Esc Back  N Edit device  Q Quit",w))
+		return panel("HOST DETAILS",m.detailRows(m.visible(),w-2,h-5),w,h-2,true)+"\n"+subtle.Render(clipLine("↑↓ Ports  Esc Back  N Edit device  Q Quit",w))
 	}
 	var top []string
 	responding:=0
