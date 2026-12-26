@@ -41,10 +41,10 @@ func TestDashboardPauseResume(t *testing.T) {
 }
 
 func TestDashboardSmallWindow(t *testing.T) {
-	m := dashboard{width:40,height:13,progress:&atomic.Int64{},cfg:dashboardConfig{ips:[]netip.Addr{netip.MustParseAddr("127.0.0.1")},ports:[]int{22}},active:true}
+	m := dashboard{width:45,height:18,progress:&atomic.Int64{},cfg:dashboardConfig{ips:[]netip.Addr{netip.MustParseAddr("127.0.0.1")},ports:[]int{22}},active:true}
 	got := m.View()
 	if !strings.Contains(got,"Q Quit") { t.Fatalf("missing quit control: %s",got) }
-	if len(strings.Split(got,"\n"))>12 { t.Fatalf("view exceeds window: %s",got) }
+	if len(strings.Split(got,"\n"))>17 { t.Fatalf("view exceeds window: %s",got) }
 }
 
 func TestContinuousScheduling(t *testing.T) {

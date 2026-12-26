@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 const defaultPorts = "21,22,23,25,53,80,110,139,143,443,445,631,3306,3389,5432,6379,8000,8080,8443"
 
 type probe struct {
@@ -49,6 +49,7 @@ type report struct {
 	ElapsedMS int64 `json:"elapsed_ms"`
 	Cancelled bool `json:"cancelled"`
 	Results []result `json:"results"`
+	Hostnames map[string]string `json:"hostnames,omitempty"`
 }
 
 var services = map[int]string{
@@ -264,9 +265,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	tui := fs.Bool("tui", false, "open continuous monitoring dashboard")
 	watch := fs.Bool("watch", false, "alias for -tui")
 	interval := fs.Duration("interval", 15*time.Second, "delay between dashboard scans (5s–24h)")
+	once := fs.Bool("once", false, "force a one-time CLI scan")
+	history := fs.String("history", defaultHistoryPath(), "persistent dashboard history file")
+	noHistory := fs.Bool("no-history", false, "disable persistent activity history")
+	noDNS := fs.Bool("no-dns", false, "skip reverse-DNS hostnames in dashboard")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "NetScout — TCP network scanner for authorized networks")
-		fmt.Fprintln(stderr, "Usage: netscout -target HOST [options]")
+		fmt.Fprintln(stderr, "Usage: netscout [options]")
+		fmt.Fprintln(stderr, "No target: interactive dashboard with local-network setup.")
 		fs.PrintDefaults()
 		fmt.Fprintln(stderr, "Example: netscout -target 192.168.1.10 -ports 22,80,443")
 	}
@@ -280,12 +286,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "NetScout "+version)
 		return 0
 	}
-	if strings.TrimSpace(*target) == "" || fs.NArg() != 0 || *workers < 1 || *workers > 64 || *timeout < 50*time.Millisecond || *timeout > 30*time.Second {
-		fmt.Fprintln(stderr, "Invalid options: provide a target, 1–64 workers and a timeout of 50ms–30s.")
+	if fs.NArg() != 0 || *workers < 1 || *workers > 64 || *timeout < 50*time.Millisecond || *timeout > 30*time.Second {
+		fmt.Fprintln(stderr, "Invalid options: use 1–64 workers and a timeout of 50ms–30s.")
 		fs.Usage()
 		return 2
 	}
-	if (*tui || *watch) && (*asJSON || *interval < 5*time.Second || *interval > 24*time.Hour) {
+	dashboardMode := !*once && !*asJSON && (*tui || *watch || strings.TrimSpace(*target) == "")
+	if (*tui || *watch) && (*once || *asJSON) {
+		fmt.Fprintln(stderr, "-tui/-watch cannot be combined with -once or -json.")
+		return 2
+	}
+	if !dashboardMode && strings.TrimSpace(*target) == "" {
+		fmt.Fprintln(stderr, "One-time CLI or JSON scans require -target.")
+		return 2
+	}
+	if dashboardMode && (*interval < 5*time.Second || *interval > 24*time.Hour) {
 		fmt.Fprintln(stderr, "Dashboard requires an interval of 5s–24h and cannot be combined with -json.")
 		return 2
 	}
@@ -296,6 +311,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	cfg := dashboardConfig{target:strings.TrimSpace(*target), ports:ports, workers:*workers,
+		timeout:*timeout, interval:*interval, showAll:*all, historyPath:*history, lookupNames:!*noDNS}
+	if *noHistory { cfg.historyPath = "" }
+	if dashboardMode && cfg.target == "" {
+		return runDashboard(ctx, stdout, stderr, cfg)
+	}
 	resolveCtx, resolveCancel := context.WithTimeout(ctx, 10*time.Second)
 	ips, err := targets(resolveCtx, *target)
 	resolveCancel()
@@ -307,11 +328,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Scan exceeds 100,000 connection attempts; choose fewer hosts or ports.")
 		return 2
 	}
-	if *tui || *watch {
-		return runDashboard(ctx, stdout, stderr, dashboardConfig{
-			target: *target, ips: ips, ports: ports, workers: *workers,
-			timeout: *timeout, interval: *interval, showAll: *all,
-		})
+	if dashboardMode {
+		cfg.ips = ips
+		return runDashboard(ctx, stdout, stderr, cfg)
 	}
 	r := report{Version:version, Target:*target, Hosts:len(ips), PortsPerHost:len(ports), Planned:len(ips)*len(ports)}
 	if !*asJSON {

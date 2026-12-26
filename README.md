@@ -16,7 +16,7 @@ go version
 ```
 
 Use Go 1.23 or later. Extract the project ZIP, open a terminal in the
-`netscout` directory, and run:
+project directory (net-scout if cloned), and run:
 
 ```bash
 go mod tidy
@@ -33,7 +33,62 @@ install -m 755 netscout ~/.local/bin/netscout
 
 Make sure ~/.local/bin is on your PATH before using the command without ./.
 
-## Live dashboard (new in v0.2)
+## Launch NetScout v0.3
+
+Run the executable with no arguments to open the new interactive setup:
+
+```bash
+./netscout
+```
+
+NetScout suggests a local IPv4 subnet from your active network interfaces,
+preferring the default-route interface on Linux. If the actual subnet is
+larger than /24, it suggests only the /24 around your local address. Press F2
+to cycle the available local network suggestions, including loopback.
+Confirm the authorized target and press Enter to begin. Nothing is scanned
+until you confirm the setup. Enter any explicit address or hostname instead
+if the suggestion is wrong.
+
+The setup also accepts a port list or range, refresh interval, worker count,
+and connection timeout. Tab or Up/Down switches fields, Ctrl+U clears a
+field, and Backspace edits the end. Press E during monitoring to return to
+settings; the existing scan finishes before changes can be applied. Enter
+validates and begins a new scan with the updated configuration. Esc cancels
+editing. Changing configuration resets the comparison baseline so unrelated
+networks are not treated as disappearances.
+
+On wider terminals (90+ usable columns), hosts and port details appear in
+side-by-side bordered panels. On narrower terminals, Enter switches to the
+details screen and Esc returns. The selected host stays highlighted. Enter
+focuses port details for scrolling, and Esc restores host navigation.
+
+Reverse DNS (PTR) is attempted for responding hosts, with bounded parallel
+lookups and short per-address timeouts. Names are cached for the current
+configuration (including unsuccessful lookups); a name may be missing,
+stale, or misleading, and is not verified device identity. Run with -no-dns
+to skip this phase.
+
+### Persistent history
+
+Press H to see recent activity (newest first). The application appends
+completed-scan summaries and detected TCP changes to:
+
+```text
+~/.local/state/netscout/history.jsonl
+```
+
+If XDG_STATE_HOME is set to an absolute directory, the path is
+$XDG_STATE_HOME/netscout/history.jsonl instead. Each line is a JSON object
+with time, target, and message. The history screen loads up to 300 recent
+events from the last 256 KiB; older events remain in the file. The log is
+local, is not automatically rotated, and may contain private network IPs and
+port information. You can choose an alternative path with -history or disable
+disk persistence with -no-history. Live in-memory activity still works.
+
+Existing -target commands without -tui remain one-time scans; explicit
+dashboard launches still work as before.
+
+## Live dashboard
 
 Start NetScout in continuous monitoring mode:
 
@@ -71,17 +126,20 @@ By default, unconfirmed hosts are hidden. Press A to show them.
 | P or Space | Pause after current scan; resume immediately |
 | R | Start a scan now (once if paused; ignored during an active scan) |
 | A | Toggle all targets / responsive hosts |
+| E | Edit scan settings |
+| H | Show saved activity history |
 | S | Save latest complete scan as a unique JSON file in current directory |
 | Q or Ctrl+C | Quit and stop active scanning |
 
 The activity log records transitions in observed TCP responses and open ports.
 A port disappearing from the open list is reported as **no longer observed
 open**, not necessarily closed; a timeout can be caused by filtering or loss.
-The log retains up to 100 messages in memory, displaying the most recent
-entries. It is reset when you restart NetScout. Saved files contain the latest
-complete scan, including unsuccessful probes, and are not overwritten.
+The live log retains up to 100 messages in memory. Completed-scan changes also
+go to persistent history unless disabled. Saved files contain the latest
+complete scan, including unsuccessful probes and available PTR names, and
+are not overwritten.
 
-The terminal needs at least 40 columns and 13 rows; 100x30 or larger is ideal.
+The terminal needs at least 41 columns and 17 rows; 110x30 or larger is ideal.
 The terminal's color capabilities determine the rendered colors. Use a local
 interactive terminal, rather than redirecting the dashboard to a file.
 
@@ -123,12 +181,16 @@ to localhost, rather than accessible across your LAN.
 
 | Flag | Purpose | Default |
 | --- | --- | --- |
-| -target | Required IP, hostname, or IPv4 CIDR /24–/32 | none |
+| -target | Optional IP, hostname or IPv4 CIDR /24–/32; omit for setup | none |
 | -ports | Ports, ranges, or a combination | 19 common TCP ports |
 | -workers | Max simultaneous connection attempts (1–64) | 16 |
 | -timeout | Maximum duration per connection (50ms–30s) | 750ms |
 | -all | Show non-open results (CLI) or all targets initially (dashboard) | false |
-| -tui / -watch | Open live continuous dashboard | false |
+| -tui / -watch | Open live continuous dashboard with specified target | false |
+| -once | Force one-time CLI scan (requires -target) | false |
+| -history | Path to persistent dashboard JSONL history | local state dir |
+| -no-history | Do not write persistent history | false |
+| -no-dns | Skip reverse-DNS lookups | false |
 | -interval | Delay after completed scan (5s–24h, dashboard only) | 15s |
 | -json | Emit machine-readable JSON to stdout | false |
 | -version | Print version | |
@@ -207,8 +269,6 @@ change detection, pause/resume transitions, and small-window rendering. They do 
 Use only on systems you own or have explicit permission to assess. Even a
 basic TCP connect scan can be logged by the destination or network.
 
-Version 0.2.0 adds continuous monitoring, a keyboard-controlled terminal
-dashboard, TCP response and open-port change detection, and JSON snapshots.
-The original one-time CLI scan remains the default. Future extensions could
-include configurable profiles, persistent scan history and more detailed
-diagnostics.
+Version 0.3.0 adds local-network detection and confirmation, default dashboard
+startup without arguments, reverse DNS, persistent history, a split-pane UI,
+and editable scan settings. One-time CLI scans remain available with -target.

@@ -23,6 +23,8 @@ type dashboardConfig struct {
 	workers int
 	timeout, interval time.Duration
 	showAll bool
+	historyPath string
+	lookupNames bool
 }
 
 type hostView struct {
@@ -34,6 +36,7 @@ type hostView struct {
 
 type scanFinished struct {
 	report report
+	names map[string]string
 }
 type clockTick time.Time
 type saveFinished struct {
@@ -54,6 +57,11 @@ type dashboard struct {
 	logs []string
 	next, now, lastAt time.Time
 	notice string
+	names map[string]string
+	history []historyEntry
+	historyView bool
+	historyOffset int
+	form *settingsForm
 }
 
 var (
@@ -69,8 +77,16 @@ func runDashboard(parent context.Context, stdout, stderr io.Writer, cfg dashboar
 	defer cancel()
 	m := dashboard{
 		ctx: ctx, cfg: cfg, progress: &atomic.Int64{},
-		width: 80, height: 24, active: true, all: cfg.showAll,
+		width: 80, height: 24, active: len(cfg.ips)>0, all: cfg.showAll,
+		names: map[string]string{},
 		now: time.Now(),
+	}
+	var historyErr error
+	m.history,historyErr=loadHistory(cfg.historyPath)
+	if historyErr!=nil {m.notice="History unavailable: "+historyErr.Error()}
+	if !m.active {
+		f:=newForm(cfg,true)
+		m.form=&f
 	}
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout))
 	if _, err := p.Run(); err != nil {
@@ -84,7 +100,7 @@ func runDashboard(parent context.Context, stdout, stderr io.Writer, cfg dashboar
 }
 
 func (m dashboard) scanCmd() tea.Cmd {
-	cfg, ctx, progress := m.cfg, m.ctx, m.progress
+	cfg, ctx, progress, names := m.cfg, m.ctx, m.progress, m.names
 	return func() tea.Msg {
 		start := time.Now()
 		r := report{Version:version, Target:cfg.target, Hosts:len(cfg.ips), PortsPerHost:len(cfg.ports), Planned:len(cfg.ips)*len(cfg.ports)}
@@ -94,7 +110,12 @@ func (m dashboard) scanCmd() tea.Cmd {
 		r.ElapsedMS = time.Since(start).Milliseconds()
 		r.Cancelled = ctx.Err() != nil
 		summarize(&r, results, true)
-		return scanFinished{report:r}
+		if cfg.lookupNames && !r.Cancelled {
+			names = resolveNames(ctx,makeHosts(cfg.ips,results),names)
+		}
+		r.Cancelled=ctx.Err()!=nil
+		r.Hostnames=names
+		return scanFinished{report:r,names:names}
 	}
 }
 
@@ -103,7 +124,8 @@ func tick() tea.Cmd {
 }
 
 func (m dashboard) Init() tea.Cmd {
-	return tea.Batch(m.scanCmd(), tick())
+	if m.active {return tea.Batch(m.scanCmd(), tick())}
+	return tick()
 }
 
 func (m *dashboard) begin() tea.Cmd {
@@ -223,7 +245,7 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = v.Width, v.Height
 	case clockTick:
 		m.now = time.Time(v)
-		if !m.active && !m.paused && !m.now.Before(m.next) {
+		if m.form==nil && !m.active && !m.paused && !m.now.Before(m.next) {
 			cmd := m.begin()
 			return m, tea.Batch(cmd, tick())
 		}
@@ -233,14 +255,38 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if v.report.Cancelled { return m, tea.Quit }
 		ip := m.picked()
 		newHosts := makeHosts(m.cfg.ips, v.report.Results)
-		for _, e := range changes(m.hosts,newHosts) { m.log(e) }
+		events:=changes(m.hosts,newHosts)
+		m.names=v.names
+		for _, e := range events[maxInt(0,len(events)-99):] { m.log(e) }
 		m.hosts = newHosts
 		m.restoreSelection(ip)
 		m.last = v.report
 		m.completed++
 		m.lastAt = time.Now()
 		m.next = m.lastAt.Add(m.cfg.interval)
-		m.log(fmt.Sprintf("Scan %d complete: %d open ports",m.completed,m.last.Open))
+		summary:=fmt.Sprintf("Scan %d complete: %d open ports",m.completed,m.last.Open)
+		m.log(summary)
+		now:=time.Now()
+		entries:=make([]historyEntry,0,len(events)+1)
+		for _,e:=range events {entries=append(entries,historyEntry{Time:now,Target:m.cfg.target,Message:e})}
+		entries=append(entries,historyEntry{Time:now,Target:m.cfg.target,Message:summary})
+		m.history=keepHistory(m.history,entries...)
+		if err:=appendHistory(m.cfg.historyPath,entries);err!=nil {m.notice="History save failed: "+err.Error()}
+	case configChecked:
+		if m.form==nil {return m,nil}
+		m.form.validating=false
+		if v.err!=nil {m.form.err=v.err.Error();return m,nil}
+		m.cfg=v.cfg
+		m.form=nil
+		m.hosts=nil
+		m.names=map[string]string{}
+		m.cursor,m.detailOffset,m.completed=0,0,0
+		m.detail,m.paused,m.historyView=false,false,false
+		m.last=report{}
+		m.logs=nil
+		m.log("Settings applied; starting new scan")
+		cmd:=m.begin()
+		return m,cmd
 	case saveFinished:
 		m.saving = false
 		if v.err != nil {
@@ -250,7 +296,46 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.log(m.notice)
 	case tea.KeyMsg:
+		if v.String()=="ctrl+c" {return m,tea.Quit}
+		if m.form!=nil {
+			f:=m.form
+			if f.validating {return m,nil}
+			switch v.String(){
+			case "esc":
+				if !f.ready {return m,tea.Quit}
+				m.form=nil
+			case "tab","down": f.field=(f.field+1)%len(f.values)
+			case "shift+tab","up": f.field=(f.field+len(f.values)-1)%len(f.values)
+			case "f2":
+				f.choice=(f.choice+1)%len(f.choices)
+				f.values[0]=f.choices[f.choice].target
+			case "ctrl+u": f.values[f.field]=""
+			case "backspace","delete":
+				r:=[]rune(f.values[f.field]);if len(r)>0 {f.values[f.field]=string(r[:len(r)-1])}
+			case "enter":
+				if m.active {f.err="Wait for the current scan to finish, then Enter again";return m,nil}
+				f.err="";f.validating=true
+				return m,f.validate(m.ctx,m.cfg)
+			default:
+				if v.Type==tea.KeyRunes && len([]rune(f.values[f.field]))+len(v.Runes)<=8192 {f.values[f.field]+=string(v.Runes)}
+				if v.String()==" " && v.Type!=tea.KeyRunes && len(f.values[f.field])<8192 {f.values[f.field]+=" "}
+			}
+			return m,nil
+		}
+		if m.historyView {
+			switch v.String(){
+			case "q":return m,tea.Quit
+			case "esc","h":m.historyView=false
+			case "up","k":if m.historyOffset>0 {m.historyOffset--}
+			case "down","j":if m.historyOffset+1<len(m.history){m.historyOffset++}
+			}
+			return m,nil
+		}
 		switch v.String() {
+		case "e":
+			f:=newForm(m.cfg,false);m.form=&f
+		case "h":
+			m.historyView=true;m.historyOffset=0
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		case "esc":
@@ -310,103 +395,6 @@ func portText(ports []int) string {
 	items := make([]string,len(ports))
 	for i,p := range ports { items[i] = fmt.Sprint(p) }
 	return strings.Join(items,", ")
-}
-
-func (m dashboard) View() string {
-	w,h := m.width,m.height
-	if w < 40 || h < 13 {
-		return "NetScout — enlarge terminal (40x13 minimum).\nQ: quit"
-	}
-	w = minInt(w-1,120)
-	var lines []string
-	line := func(s string) { lines = append(lines,clipLine(s,w)) }
-	styleLine := func(style lipgloss.Style, s string) { lines = append(lines,style.Render(clipLine(s,w))) }
-	rule := func() { styleLine(subtle,strings.Repeat("─",w)) }
-	detected := 0
-	for _, host := range m.hosts { if host.responded { detected++ } }
-	state := "WAITING"
-	if m.active { state = "SCANNING" }
-	if m.paused && m.active { state = "PAUSING AFTER SCAN" } else if m.paused { state = "PAUSED" }
-	styleLine(brand,fmt.Sprintf("NETSCOUT  /  v%s  ·  %s",version,state))
-	line(fmt.Sprintf("%s  |  %d ports/host  |  refresh %s",m.cfg.target,len(m.cfg.ports),m.cfg.interval))
-	rule()
-	styleLine(accent,fmt.Sprintf("RESPONDING %d/%d   OPEN %d   SCANS %d",detected,len(m.cfg.ips),m.last.Open,m.completed))
-	planned := len(m.cfg.ips)*len(m.cfg.ports)
-	if m.active {
-		done := int(m.progress.Load())
-		barWidth := minInt(18,w-24)
-		fill := done*barWidth/planned
-		if fill > barWidth { fill = barWidth }
-		line(fmt.Sprintf("[%s%s] %d/%d",strings.Repeat("=",fill),strings.Repeat("-",barWidth-fill),done,planned))
-	} else if m.paused {
-		line("Paused — P to resume, R to scan once")
-	} else {
-		remaining := m.next.Sub(m.now).Round(time.Second)
-		if remaining < 0 { remaining = 0 }
-		line(fmt.Sprintf("Next scan in %s  |  last: %.1fs",remaining,float64(m.last.ElapsedMS)/1000))
-	}
-	rule()
-
-	rows := m.visible()
-	if m.detail && m.cursor < len(rows) {
-		host := rows[m.cursor]
-		styleLine(accent,"HOST DETAILS  /  "+host.ip)
-		line(fmt.Sprintf("TCP ports tested: %d  |  Open: %d",len(host.results),len(host.open)))
-		styleLine(subtle,fmt.Sprintf("%-7s %-14s %-12s %s","PORT","STATUS","SERVICE*","TIME"))
-		limit := h-len(lines)-5
-		if limit < 1 { limit=1 }
-		start := minInt(m.detailOffset,maxInt(0,len(host.results)-limit))
-		for _,r := range host.results[start:minInt(len(host.results),start+limit)] {
-			label := r.ServiceHint
-			if label == "" { label = "-" }
-			row := fmt.Sprintf("%-7d %-14s %-12s %dms",r.Port,r.Status,label,r.DurationMS)
-			if r.Status == "open" { styleLine(brand,row) } else { line(row) }
-		}
-		line("* Port-based service hints, not verified.")
-	} else {
-		filter := "RESPONDING HOSTS"
-		if m.all { filter = "ALL TARGETS" }
-		styleLine(accent,fmt.Sprintf("%s  (%d)",filter,len(rows)))
-		ipWidth := 19
-		if w >= 88 { ipWidth = 40 }
-		styleLine(subtle,fmt.Sprintf("  %-*s %-12s %s",ipWidth,"ADDRESS","TCP STATE","OPEN PORTS"))
-		logBudget := 4
-		if h < 20 { logBudget = 2 }
-		limit := maxInt(1,h-len(lines)-logBudget-4)
-		start := 0
-		if m.cursor >= limit { start = m.cursor-limit+1 }
-		if len(rows)==0 {
-			if m.completed==0 { line("Waiting for first scan...") } else { line("No responding hosts; press A to see all targets.") }
-		}
-		for i:=start; i<minInt(len(rows),start+limit); i++ {
-			host := rows[i]
-			status := "unconfirmed"
-			if host.responded { status = "responding" }
-			prefix := "  "
-			if i==m.cursor { prefix = "> " }
-			row := fmt.Sprintf("%s%-*s %-12s %s",prefix,ipWidth,clipLine(host.ip,ipWidth),status,portText(host.open))
-			if i==m.cursor { styleLine(selected,row) } else { line(row) }
-		}
-		if len(rows)>limit { styleLine(subtle,fmt.Sprintf("Showing %d-%d of %d",start+1,minInt(len(rows),start+limit),len(rows))) }
-		rule()
-		styleLine(accent,"ACTIVITY")
-		for _,event := range m.logs[maxInt(0,len(m.logs)-logBudget+1):] { styleLine(subtle,event) }
-	}
-	rule()
-	if m.notice!="" && len(lines)<h-2 { styleLine(warning,m.notice) }
-	if w>=80 {
-		styleLine(subtle,"↑↓/JK Move · Enter Detail · Esc Back · P Pause · R Rescan · A All · S Save · Q Quit")
-	} else {
-		styleLine(subtle,"↑↓/JK Move  Enter Detail  Esc Back  P Pause")
-		styleLine(subtle,"R Rescan  A All  S Save  Q Quit")
-	}
-	// Reserve the last line so the terminal renderer does not scroll.
-	if len(lines)>h-1 {
-		footer := 1
-		if w<80 { footer=2 }
-		lines = append(append([]string(nil),lines[:h-1-footer]...),lines[len(lines)-footer:]...)
-	}
-	return strings.Join(lines,"\n")
 }
 
 func minInt(a,b int) int { if a<b {return a}; return b }
